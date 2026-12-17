@@ -31,6 +31,7 @@ function log(...args) {
 // The only way a pairing code is ever requested: this server. Nothing is requested
 // automatically, not on boot and not on a reconnect, so the number is never hammered.
 let sockRef = null;
+let sockReady = false; // true once the socket has offered a QR or is open: the only state where WhatsApp answers a pairing request
 let latestQr = null;
 const PAIR_COOLDOWN_MS = 10 * 60 * 1000;
 let lastCodeAt = null;
@@ -52,7 +53,13 @@ if (PORT) {
       if (req.url === '/pair-code') {
         const phone = (process.env.PAIR_PHONE || '').replace(/[^0-9]/g, '');
         if (!phone) return send(400, { error: 'no_pair_phone' });
-        if (!sockRef) return send(503, { error: 'bridge_not_ready', detail: 'the WhatsApp socket is not open yet' });
+        if (!sockRef || !sockReady) {
+          return send(503, {
+            error: 'socket_not_open',
+            detail: 'the WhatsApp socket is not open yet — nothing was asked of WhatsApp, retry in a few seconds',
+            retry_in_seconds: 15,
+          });
+        }
         const waited = lastCodeAt ? Date.now() - new Date(lastCodeAt).getTime() : PAIR_COOLDOWN_MS;
         if (waited < PAIR_COOLDOWN_MS) {
           return send(429, {
@@ -75,6 +82,11 @@ if (PORT) {
           // A refusal (rate-overlimit, etc.) also starts the 10-minute window: pressing again
           // straight away would only keep the number flagged.
           log('pairing code failed', e.message);
+          // A closed socket means WhatsApp was never asked: no cooldown, just a retry hint.
+          if (/Connection Closed|connection closed|not open|timed out|Socket/i.test(e.message || '')) {
+            return send(503, { error: 'socket_not_open', detail: e.message, retry_in_seconds: 15 });
+          }
+          // A real refusal (rate-overlimit etc.) costs the number, so it starts the window too.
           lastCodeAt = new Date().toISOString();
           state_has_code = false;
           publish({ status: 'pair_idle', note: 'واتساب رفض طلب الكود (' + e.message + '). ما كنعاودوش قبل 10 دقايق.' });
@@ -144,6 +156,7 @@ async function start() {
   sock.ev.on('connection.update', (update) => {
     const { connection, lastDisconnect, qr } = update;
     if (qr) {
+      sockReady = true;
       // Held in memory and served on demand from POST /qr. Nothing is printed or shown
       // unless someone asks, so a stray reconnect never starts a pairing attempt.
       latestQr = qr;
@@ -151,6 +164,7 @@ async function start() {
       if (!state_has_code) publish({ status: 'pair_idle', note: 'الجسر واصل، ما كاين حتى طلب. طلب كود من /admin/whatsapp.' });
     }
     if (connection === 'open') {
+      sockReady = true;
       log('connected as', sock.user && sock.user.id);
       publish({ status: 'linked', linked: true, jid: (sock.user && sock.user.id) || null, code: null, qr: null, error: null });
     }
@@ -161,6 +175,7 @@ async function start() {
         publish({ status: 'stopped', error: `session ended (status ${code}) — logged out or banned` });
         stop(`session ended (status ${code}) — the number was logged out or banned`);
       }
+      sockReady = false;
       state_has_code = false;
       publish({ status: 'pair_idle', note: 'السوكيت تسد (' + code + ') و عاود كيتصل. ما تسالش حتى كود — طلب كود جديد من /admin/whatsapp.' });
       log('connection closed', code, '— retrying in 5s');
