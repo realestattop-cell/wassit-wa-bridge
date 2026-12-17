@@ -1,0 +1,24 @@
+# Render blueprint: one free web service, no card, no paid add-ons.
+# Free instance hours are 750/month per workspace; one always-on service fits (720-744h).
+services:
+  - type: web
+    name: wassit-wa-bridge
+    runtime: node
+    plan: free
+    rootDir: bridge
+    buildCommand: npm install --omit=dev
+    startCommand: node index.js
+    healthCheckPath: /
+    envVars:
+      - key: BRIDGE_API
+        value: https://wassit-app.vercel.app/api/whatsapp/bridge
+      - key: BRIDGE_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: PAIR_PHONE
+        value: "212775199930"
+      - key: PORT
+        value: "10000"

@@ -1,0 +1,20 @@
+{
+  "name": "wassit-wa-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "WhatsApp Web bridge: links a spare number by QR and answers through the wassit engine",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.2.3",
+    "pino": "^9.5.0",
+    "qrcode-terminal": "^0.12.0",
+    "@supabase/supabase-js": "^2.45.0"
+  }
+}
