@@ -7,7 +7,7 @@
 
 import makeWASocket, { DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
 import { useSupabaseAuthState } from './auth-supabase.js';
-import { publish, startHeartbeat } from './publish.js';
+import { publish, startHeartbeat, readPairRequest } from './publish.js';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 import http from 'node:http';
@@ -77,31 +77,48 @@ async function start() {
 
   sock.ev.on('creds.update', saveCreds);
 
-  // Pairing-code mode: on the same phone you cannot scan your own screen, so the bridge can ask
-  // WhatsApp for an 8-character code instead. Enter it in WhatsApp -> Linked devices ->
-  // "Link with phone number" on the spare phone.
+  // Pairing-code mode: on the same phone you cannot scan your own screen, so the bridge asks
+  // WhatsApp for an 8-character code. Codes are asked for only on the first boot and when
+  // someone presses the button on /admin/whatsapp, and at most 3 in a row: hammering the
+  // pairing endpoint for hours gets the number rate-limited or flagged.
   const pairPhone = (process.env.PAIR_PHONE || '').replace(/[^0-9]/g, '');
   if (pairPhone && !state.creds.registered) {
-    setTimeout(async () => {
-      try {
-        const code = await sock.requestPairingCode(pairPhone);
-        const expiresAt = new Date(Date.now() + 60_000).toISOString();
-        log('PAIRING CODE for +' + pairPhone + ':', code, '(valid ~60s)');
-        publish({ status: 'pairing', phone: pairPhone, code, expiresAt });
-        log('WhatsApp on that phone -> Linked devices -> Link with phone number -> type the code');
-        setTimeout(async () => {
-          try {
-            const again = await sock.requestPairingCode(pairPhone);
-            log('new PAIRING CODE:', again);
-            publish({ status: 'pairing', phone: pairPhone, code: again, expiresAt: new Date(Date.now() + 60_000).toISOString() });
-          } catch (e) {
-            log('could not refresh the pairing code', e.message);
-          }
-        }, 55_000);
-      } catch (e) {
-        log('pairing code failed', e.message);
+    let pairing = false;
+    let lastRequest = null;
+
+    const requestCodes = async (why) => {
+      if (pairing) return;
+      pairing = true;
+      log('pairing requested:', why);
+      for (let i = 0; i < 5; i++) {
+        try {
+          const code = await sock.requestPairingCode(pairPhone);
+          const expiresAt = new Date(Date.now() + 60_000).toISOString();
+          log('PAIRING CODE for +' + pairPhone + ':', code, '(valid ~60s)');
+          publish({ status: 'pairing', phone: pairPhone, code, expiresAt, attempt: i + 1, note: null, error: null });
+          log('WhatsApp on that phone -> Linked devices -> Link with phone number -> type the code');
+        } catch (e) {
+          log('pairing code failed', e.message);
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 55_000));
       }
-    }, 3000);
+      pairing = false;
+      publish({ status: 'pair_idle', code: null, expiresAt: null, note: 'سالات السلسلة (5 أكواد). طلب كود جديد من /admin/whatsapp.' });
+    };
+
+    setTimeout(() => requestCodes('first boot'), 3000);
+
+    // On-demand: /admin/whatsapp writes pair.json (bucket bridge) when the button is pressed.
+    setInterval(async () => {
+      try {
+        const req = await readPairRequest();
+        if (!req || !req.at) return;
+        if (lastRequest && new Date(req.at) <= new Date(lastRequest)) return;
+        lastRequest = req.at;
+        if (!pairing) requestCodes('requested on /admin/whatsapp');
+      } catch (e) {}
+    }, 10_000);
   }
 
   sock.ev.on('connection.update', (update) => {
