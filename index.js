@@ -72,9 +72,14 @@ if (PORT) {
           await writePairState({ lastCodeAt });
           return send(200, { code, expires_at: expiresAt, phone });
         } catch (e) {
+          // A refusal (rate-overlimit, etc.) also starts the 10-minute window: pressing again
+          // straight away would only keep the number flagged.
           log('pairing code failed', e.message);
-          publish({ status: 'pair_idle', note: 'واتساب رفض طلب الكود: ' + e.message });
-          return send(502, { error: 'pairing_failed', detail: e.message });
+          lastCodeAt = new Date().toISOString();
+          state_has_code = false;
+          publish({ status: 'pair_idle', note: 'واتساب رفض طلب الكود (' + e.message + '). ما كنعاودوش قبل 10 دقايق.' });
+          await writePairState({ lastCodeAt });
+          return send(502, { error: 'pairing_failed', detail: e.message, retry_in_seconds: Math.ceil(PAIR_COOLDOWN_MS / 1000) });
         }
       }
 
