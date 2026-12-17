@@ -38,14 +38,28 @@ export function publish(patch) {
   }, 400);
 }
 
-// The site writes pair.json when someone asks for a pairing code on /admin/whatsapp.
-export async function readPairRequest() {
+// pair.json remembers when a pairing code was last handed out, so the 10-minute window
+// survives a restart. Nothing else reads it.
+export async function readPairState() {
   try {
     const { data, error } = await client().storage.from(BUCKET).download('pair.json');
     if (error || !data) return null;
     return JSON.parse(await data.text());
   } catch (e) {
     return null;
+  }
+}
+
+export async function writePairState(obj) {
+  try {
+    await client()
+      .storage.from(BUCKET)
+      .upload('pair.json', new Blob([JSON.stringify(obj)], { type: 'application/json' }), {
+        upsert: true,
+        contentType: 'application/json',
+      });
+  } catch (e) {
+    console.error('pair state write failed:', e.message);
   }
 }
 
