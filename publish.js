@@ -38,6 +38,17 @@ export function publish(patch) {
   }, 400);
 }
 
+// The site writes pair.json when someone asks for a pairing code on /admin/whatsapp.
+export async function readPairRequest() {
+  try {
+    const { data, error } = await client().storage.from(BUCKET).download('pair.json');
+    if (error || !data) return null;
+    return JSON.parse(await data.text());
+  } catch (e) {
+    return null;
+  }
+}
+
 // A heartbeat every minute, so the admin page can tell a live bridge from a dead one.
 export function startHeartbeat() {
   setInterval(() => {
