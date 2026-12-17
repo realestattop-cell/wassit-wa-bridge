@@ -7,9 +7,8 @@
 
 import makeWASocket, { DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
 import { useSupabaseAuthState } from './auth-supabase.js';
-import { publish, startHeartbeat, readPairRequest } from './publish.js';
+import { publish, startHeartbeat, readPairState, writePairState } from './publish.js';
 import pino from 'pino';
-import qrcode from 'qrcode-terminal';
 import http from 'node:http';
 import fs from 'node:fs';
 
@@ -23,18 +22,70 @@ if (!KEY) {
   process.exit(1);
 }
 
+let state_has_code = false;
+
 function log(...args) {
   console.log(new Date().toISOString(), ...args);
 }
 
-// A small health endpoint: free hosts that require a bound port keep the process alive.
+// The only way a pairing code is ever requested: this server. Nothing is requested
+// automatically, not on boot and not on a reconnect, so the number is never hammered.
+let sockRef = null;
+let latestQr = null;
+const PAIR_COOLDOWN_MS = 10 * 60 * 1000;
+let lastCodeAt = null;
+
 if (PORT) {
   http
-    .createServer((req, res) => {
-      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end('wassit bridge alive\n');
+    .createServer(async (req, res) => {
+      const send = (status, obj) => {
+        res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(obj));
+      };
+      if (req.method === 'GET' && (req.url === '/' || req.url === '/health')) {
+        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+        return res.end('wassit bridge alive\n');
+      }
+      if (req.method !== 'POST') return send(405, { error: 'method_not_allowed' });
+      if (req.headers['x-bridge-key'] !== KEY) return send(403, { error: 'forbidden' });
+
+      if (req.url === '/pair-code') {
+        const phone = (process.env.PAIR_PHONE || '').replace(/[^0-9]/g, '');
+        if (!phone) return send(400, { error: 'no_pair_phone' });
+        if (!sockRef) return send(503, { error: 'bridge_not_ready', detail: 'the WhatsApp socket is not open yet' });
+        const waited = lastCodeAt ? Date.now() - new Date(lastCodeAt).getTime() : PAIR_COOLDOWN_MS;
+        if (waited < PAIR_COOLDOWN_MS) {
+          return send(429, {
+            error: 'rate_limited',
+            wait_seconds: Math.ceil((PAIR_COOLDOWN_MS - waited) / 1000),
+            last_code_at: lastCodeAt,
+            code: null,
+          });
+        }
+        try {
+          const code = await sockRef.requestPairingCode(phone);
+          lastCodeAt = new Date().toISOString();
+          state_has_code = true;
+          const expiresAt = new Date(Date.now() + 60_000).toISOString();
+          log('PAIRING CODE requested through the API for +' + phone + ':', code);
+          publish({ status: 'pairing', phone, code, expiresAt, nextCodeAt: new Date(Date.now() + PAIR_COOLDOWN_MS).toISOString(), note: null, error: null });
+          await writePairState({ lastCodeAt });
+          return send(200, { code, expires_at: expiresAt, phone });
+        } catch (e) {
+          log('pairing code failed', e.message);
+          publish({ status: 'pair_idle', note: 'واتساب رفض طلب الكود: ' + e.message });
+          return send(502, { error: 'pairing_failed', detail: e.message });
+        }
+      }
+
+      if (req.url === '/qr') {
+        if (!latestQr) return send(404, { error: 'no_qr', detail: 'the socket has not offered a QR yet' });
+        return send(200, { qr: latestQr });
+      }
+
+      return send(404, { error: 'not_found' });
     })
-    .listen(PORT, () => log('health server on', PORT));
+    .listen(PORT, () => log('api server on', PORT));
 }
 
 function stop(reason) {
@@ -63,6 +114,10 @@ async function start() {
   const { state, saveCreds, hadSession } = await useSupabaseAuthState();
   log(hadSession ? 'linked session found in Supabase — reconnecting without a new QR' : 'no linked session yet');
   startHeartbeat();
+  try {
+    const prev = await readPairState();
+    if (prev && prev.lastCodeAt) lastCodeAt = prev.lastCodeAt;
+  } catch (e) {}
   publish({ status: 'connecting', linked: hadSession });
   const { version } = await fetchLatestBaileysVersion();
 
@@ -77,56 +132,18 @@ async function start() {
 
   sock.ev.on('creds.update', saveCreds);
 
-  // Pairing-code mode: on the same phone you cannot scan your own screen, so the bridge asks
-  // WhatsApp for an 8-character code. Codes are asked for only on the first boot and when
-  // someone presses the button on /admin/whatsapp, and at most 3 in a row: hammering the
-  // pairing endpoint for hours gets the number rate-limited or flagged.
-  const pairPhone = (process.env.PAIR_PHONE || '').replace(/[^0-9]/g, '');
-  if (pairPhone && !state.creds.registered) {
-    let pairing = false;
-    let lastRequest = null;
-
-    const requestCodes = async (why) => {
-      if (pairing) return;
-      pairing = true;
-      log('pairing requested:', why);
-      for (let i = 0; i < 5; i++) {
-        try {
-          const code = await sock.requestPairingCode(pairPhone);
-          const expiresAt = new Date(Date.now() + 60_000).toISOString();
-          log('PAIRING CODE for +' + pairPhone + ':', code, '(valid ~60s)');
-          publish({ status: 'pairing', phone: pairPhone, code, expiresAt, attempt: i + 1, note: null, error: null });
-          log('WhatsApp on that phone -> Linked devices -> Link with phone number -> type the code');
-        } catch (e) {
-          log('pairing code failed', e.message);
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 55_000));
-      }
-      pairing = false;
-      publish({ status: 'pair_idle', code: null, expiresAt: null, note: 'سالات السلسلة (5 أكواد). طلب كود جديد من /admin/whatsapp.' });
-    };
-
-    setTimeout(() => requestCodes('first boot'), 3000);
-
-    // On-demand: /admin/whatsapp writes pair.json (bucket bridge) when the button is pressed.
-    setInterval(async () => {
-      try {
-        const req = await readPairRequest();
-        if (!req || !req.at) return;
-        if (lastRequest && new Date(req.at) <= new Date(lastRequest)) return;
-        lastRequest = req.at;
-        if (!pairing) requestCodes('requested on /admin/whatsapp');
-      } catch (e) {}
-    }, 10_000);
-  }
+  // No pairing request happens here on purpose: the socket just connects, and a code is
+  // asked for only when someone calls POST /pair-code on this server.
+  sockRef = sock;
 
   sock.ev.on('connection.update', (update) => {
     const { connection, lastDisconnect, qr } = update;
     if (qr) {
-      log('SCAN THIS QR WITH THE SPARE PHONE (WhatsApp → Linked devices → Link a device)');
-      qrcode.generate(qr, { small: true });
-      publish({ status: 'pairing', qr });
+      // Held in memory and served on demand from POST /qr. Nothing is printed or shown
+      // unless someone asks, so a stray reconnect never starts a pairing attempt.
+      latestQr = qr;
+      log('QR available (not shown): request it from /admin/whatsapp if you want to pair that way');
+      if (!state_has_code) publish({ status: 'pair_idle', note: 'الجسر واصل، ما كاين حتى طلب. طلب كود من /admin/whatsapp.' });
     }
     if (connection === 'open') {
       log('connected as', sock.user && sock.user.id);
@@ -139,7 +156,8 @@ async function start() {
         publish({ status: 'stopped', error: `session ended (status ${code}) — logged out or banned` });
         stop(`session ended (status ${code}) — the number was logged out or banned`);
       }
-      publish({ status: 'reconnecting', error: `connection closed (${code})` });
+      state_has_code = false;
+      publish({ status: 'pair_idle', note: 'السوكيت تسد (' + code + ') و عاود كيتصل. ما تسالش حتى كود — طلب كود جديد من /admin/whatsapp.' });
       log('connection closed', code, '— retrying in 5s');
       setTimeout(() => start().catch((e) => stop('restart failed: ' + e.message)), 5000);
     }
