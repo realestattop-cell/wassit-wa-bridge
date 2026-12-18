@@ -1,3 +1,8 @@
+// This module loads first, so the process-wide guards live here: a transient error in one
+// socket callback must never take the bridge (and its linked session) down.
+process.on('unhandledRejection', (e) => console.error('unhandled rejection (kept running):', (e && e.message) || e));
+process.on('uncaughtException', (e) => console.error('uncaught exception (kept running):', (e && e.message) || e));
+
 // Baileys auth state kept in Supabase Storage instead of the local disk.
 // Free hosts wipe the disk on every restart, so the linked-device session has to live outside
 // the container: one private object, `auth.json`, in the `bridge` bucket.
