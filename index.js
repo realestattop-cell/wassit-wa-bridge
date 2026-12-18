@@ -24,6 +24,17 @@ if (!KEY) {
 
 let state_has_code = false;
 
+// Diagnostics, exposed on /health so a silent failure is visible instead of invisible.
+const diag = {
+  startedAt: new Date().toISOString(),
+  lastEventAt: null,
+  upserts: 0,
+  lastUpsert: null,
+  lastEngine: null,
+  lastInbound: null,
+  lastSend: null,
+};
+
 // The bridge is a long-lived socket: a transient error in one callback must not take the
 // whole process (and the linked session) down with it.
 process.on('unhandledRejection', (e) => log('unhandled rejection (kept running):', (e && e.message) || e));
@@ -48,9 +59,25 @@ if (PORT) {
         res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify(obj));
       };
-      if (req.method === 'GET' && (req.url === '/' || req.url === '/health')) {
+      if (req.method === 'GET' && req.url === '/') {
         res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
         return res.end('wassit bridge alive\n');
+      }
+      if (req.method === 'GET' && req.url === '/health') {
+        const ws = sockRef && sockRef.ws;
+        return send(200, {
+          ok: Boolean(sockRef && sockRef.user),
+          started_at: diag.startedAt,
+          me: (sockRef && sockRef.user && sockRef.user.id) || null,
+          ws_state: ws && typeof ws.readyState !== 'undefined' ? ws.readyState : null,
+          last_event_at: diag.lastEventAt,
+          upserts: diag.upserts,
+          last_upsert: diag.lastUpsert,
+          last_inbound: diag.lastInbound,
+          last_engine: diag.lastEngine,
+          last_send: diag.lastSend,
+          engine_api: API,
+        });
       }
       if (req.method !== 'POST') return send(405, { error: 'method_not_allowed' });
       if (req.headers['x-bridge-key'] !== KEY) return send(403, { error: 'forbidden' });
@@ -127,6 +154,7 @@ async function askEngine(from, text, messageId) {
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
     log('engine error', res.status, JSON.stringify(body).slice(0, 200));
+    diag.lastEngine = { at: new Date().toISOString(), ok: false, status: res.status, body: JSON.stringify(body).slice(0, 300) };
     return null;
   }
   return body;
@@ -160,6 +188,9 @@ async function start() {
 
   sock.ev.on('connection.update', (update) => {
     const { connection, lastDisconnect, qr } = update;
+    diag.lastEventAt = new Date().toISOString();
+    log('connection.update', connection || (qr ? 'qr' : 'update'),
+      lastDisconnect && lastDisconnect.error && lastDisconnect.error.output ? 'code ' + lastDisconnect.error.output.statusCode : '');
     if (qr) {
       sockReady = true;
       // Held in memory and served on demand from POST /qr. Nothing is printed or shown
@@ -189,22 +220,40 @@ async function start() {
   });
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
+    diag.upserts += 1;
+    diag.lastEventAt = new Date().toISOString();
+    diag.lastUpsert = {
+      at: diag.lastEventAt,
+      type,
+      count: messages.length,
+      sample: messages.slice(0, 3).map((m) => ({
+        jid: (m.key && m.key.remoteJid) || null,
+        fromMe: Boolean(m.key && m.key.fromMe),
+        keys: m.message ? Object.keys(m.message).slice(0, 3) : [],
+      })),
+    };
+    log('upsert', type, 'count', messages.length, JSON.stringify(diag.lastUpsert.sample).slice(0, 200));
+    if (type !== 'notify' && type !== 'append') return;
     for (const m of messages) {
       if (!m.message || m.key.fromMe) continue;
       const jid = m.key.remoteJid || '';
-      if (!jid.endsWith('@s.whatsapp.net')) continue; // groups and channels are out of scope
+      if (!jid.endsWith('@s.whatsapp.net')) { log('skip non-dm jid', jid); continue; }
       const text =
         m.message.conversation ||
         (m.message.extendedTextMessage && m.message.extendedTextMessage.text) ||
+        (m.message.buttonsResponseMessage && m.message.buttonsResponseMessage.selectedDisplayText) ||
+        (m.message.listResponseMessage && m.message.listResponseMessage.title) ||
         '';
-      if (!String(text).trim()) continue;
+      if (!String(text).trim()) { log('skip no-text message from', jid, Object.keys(m.message).join(',')); continue; }
       const from = jid.split('@')[0].replace(/[^0-9]/g, '');
+      diag.lastInbound = { at: new Date().toISOString(), from, text: String(text).slice(0, 200) };
       log('in', from, JSON.stringify(text).slice(0, 120));
       try {
         const answer = await askEngine(from, text, m.key.id);
+        diag.lastEngine = { at: new Date().toISOString(), ok: Boolean(answer), reply: answer && answer.reply ? String(answer.reply).slice(0, 200) : null, stage: answer && answer.stage, blocked: answer && answer.blocked };
         if (answer && answer.reply) {
           await sock.sendMessage(jid, { text: answer.reply });
+          diag.lastSend = { at: new Date().toISOString(), jid, ok: true };
           log('out', from, JSON.stringify(answer.reply).slice(0, 120), '| stage', answer.stage);
         } else {
           log('no reply for', from, JSON.stringify(answer).slice(0, 120));
