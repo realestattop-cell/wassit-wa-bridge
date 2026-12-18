@@ -34,7 +34,13 @@ async function saveBlob(supabase, text) {
     upsert: true,
     contentType: 'application/json',
   });
-  if (error) throw new Error('auth save failed: ' + error.message);
+  if (error) {
+    // A transient storage error must never kill the bridge: the linked session is still in
+    // Supabase and the next creds update saves again. Log it and carry on.
+    console.error('auth save failed (kept running):', error.message || JSON.stringify(error).slice(0, 200));
+    return false;
+  }
+  return true;
 }
 
 export async function useSupabaseAuthState() {
