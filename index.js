@@ -8,6 +8,8 @@
 import makeWASocket, { DisconnectReason, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
 import { useSupabaseAuthState } from './auth-supabase.js';
 import { publish, startHeartbeat, readPairState, writePairState } from './publish.js';
+import { handleHealth } from './health.js';
+import { handleSend } from './send-route.js';
 import pino from 'pino';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -33,6 +35,7 @@ const diag = {
   lastEngine: null,
   lastInbound: null,
   lastSend: null,
+  lastSkip: null,
 };
 
 // The bridge is a long-lived socket: a transient error in one callback must not take the
@@ -47,6 +50,7 @@ function log(...args) {
 // The only way a pairing code is ever requested: this server. Nothing is requested
 // automatically, not on boot and not on a reconnect, so the number is never hammered.
 let sockRef = null;
+let authKeys = null; // the Baileys key store, for resolving LID -> phone number
 let sockReady = false; // true once the socket has offered a QR or is open: the only state where WhatsApp answers a pairing request
 let latestQr = null;
 const PAIR_COOLDOWN_MS = 10 * 60 * 1000;
@@ -63,22 +67,9 @@ if (PORT) {
         res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
         return res.end('wassit bridge alive\n');
       }
-      if (req.method === 'GET' && req.url === '/health') {
-        const ws = sockRef && sockRef.ws;
-        return send(200, {
-          ok: Boolean(sockRef && sockRef.user),
-          started_at: diag.startedAt,
-          me: (sockRef && sockRef.user && sockRef.user.id) || null,
-          ws_state: ws && typeof ws.readyState !== 'undefined' ? ws.readyState : null,
-          last_event_at: diag.lastEventAt,
-          upserts: diag.upserts,
-          last_upsert: diag.lastUpsert,
-          last_inbound: diag.lastInbound,
-          last_engine: diag.lastEngine,
-          last_send: diag.lastSend,
-          engine_api: API,
-        });
-      }
+      if (req.method === 'GET' && req.url === '/health') return handleHealth(sockRef, send, diag, API);
+      if (req.method === 'POST' && req.url === '/send') return handleSend(req, res, sockRef, send, diag, log);
+
       if (req.method !== 'POST') return send(405, { error: 'method_not_allowed' });
       if (req.headers['x-bridge-key'] !== KEY) return send(403, { error: 'forbidden' });
 
@@ -127,30 +118,6 @@ if (PORT) {
         }
       }
 
-      if (req.url === '/send') {
-        let raw = '';
-        req.on('data', (c) => { raw += c; });
-        req.on('end', async () => {
-          let body = {};
-          try { body = JSON.parse(raw || '{}'); } catch (e) {}
-          const to = String(body.to || '').replace(/[^0-9]/g, '');
-          const text = String(body.text || '').slice(0, 2000);
-          if (!to || !text) return send(400, { error: 'to_and_text_required' });
-          if (!sockRef || !sockRef.user) return send(503, { error: 'socket_not_open' });
-          try {
-            const r = await sockRef.sendMessage(to + '@s.whatsapp.net', { text });
-            diag.lastSend = { at: new Date().toISOString(), to, ok: true, id: (r && r.key && r.key.id) || null };
-            log('sent test/outbound to', to, 'id', diag.lastSend.id);
-            return send(200, { ok: true, id: diag.lastSend.id, to });
-          } catch (e) {
-            diag.lastSend = { at: new Date().toISOString(), to, ok: false, error: e.message };
-            log('send failed to', to, e.message);
-            return send(502, { ok: false, error: e.message, to });
-          }
-        });
-        return;
-      }
-
       if (req.url === '/qr') {
         if (!latestQr) return send(404, { error: 'no_qr', detail: 'the socket has not offered a QR yet' });
         return send(200, { qr: latestQr });
@@ -159,6 +126,26 @@ if (PORT) {
       return send(404, { error: 'not_found' });
     })
     .listen(PORT, () => log('api server on', PORT));
+}
+
+// The phone number behind an inbound chat. WhatsApp now addresses many chats by LID
+// (a privacy id like 276450015977625@lid) instead of the phone-number jid, so resolve
+// the number the engine needs: the jid itself, the alt jid, or the stored LID mapping.
+async function resolvePhone(jid, altJid) {
+  const digits = (s) => String(s || '').split('@')[0].replace(/[^0-9]/g, '');
+  if (jid.endsWith('@s.whatsapp.net')) return digits(jid);
+  if (String(altJid).endsWith('@s.whatsapp.net')) return digits(altJid);
+  const lid = jid.split('@')[0];
+  try {
+    if (authKeys) {
+      const map = await authKeys.get('lid-mapping', [lid + '_reverse', lid]);
+      const pn = map[lid + '_reverse'] || map[lid];
+      if (pn) return digits(pn);
+    }
+  } catch (e) {
+    log('lid lookup failed', e.message);
+  }
+  return digits(jid);
 }
 
 function stop(reason) {
@@ -186,6 +173,7 @@ async function askEngine(from, text, messageId) {
 
 async function start() {
   const { state, saveCreds, hadSession } = await useSupabaseAuthState();
+  authKeys = state.keys;
   log(hadSession ? 'linked session found in Supabase — reconnecting without a new QR' : 'no linked session yet');
   startHeartbeat();
   try {
@@ -261,22 +249,39 @@ async function start() {
     for (const m of messages) {
       if (!m.message || m.key.fromMe) continue;
       const jid = m.key.remoteJid || '';
-      if (!jid.endsWith('@s.whatsapp.net')) { log('skip non-dm jid', jid); continue; }
+      const altJid = (m.key && (m.key.remoteJidAlt || m.key.senderPn)) || '';
+      // A DM arrives either as a phone-number jid or, with WhatsApp's privacy addressing,
+      // as a LID jid. Both are real DMs and both must reach the engine.
+      if (!jid.endsWith('@s.whatsapp.net') && !jid.endsWith('@lid')) {
+        diag.lastSkip = { at: new Date().toISOString(), jid, reason: 'non-dm' };
+        log('skip non-dm jid', jid);
+        continue;
+      }
       const text =
         m.message.conversation ||
         (m.message.extendedTextMessage && m.message.extendedTextMessage.text) ||
         (m.message.buttonsResponseMessage && m.message.buttonsResponseMessage.selectedDisplayText) ||
         (m.message.listResponseMessage && m.message.listResponseMessage.title) ||
         '';
-      if (!String(text).trim()) { log('skip no-text message from', jid, Object.keys(m.message).join(',')); continue; }
-      const from = jid.split('@')[0].replace(/[^0-9]/g, '');
-      diag.lastInbound = { at: new Date().toISOString(), from, text: String(text).slice(0, 200) };
-      log('in', from, JSON.stringify(text).slice(0, 120));
+      if (!String(text).trim()) {
+        diag.lastSkip = { at: new Date().toISOString(), jid, reason: 'no-text', keys: Object.keys(m.message).join(',') };
+        log('skip no-text message from', jid, Object.keys(m.message).join(','));
+        continue;
+      }
+      const from = await resolvePhone(jid, altJid);
+      diag.lastInbound = { at: new Date().toISOString(), from, jid, alt: altJid || null, text: String(text).slice(0, 200) };
+      log('in', from, 'via', jid, JSON.stringify(text).slice(0, 120));
       try {
         const answer = await askEngine(from, text, m.key.id);
         diag.lastEngine = { at: new Date().toISOString(), ok: Boolean(answer), reply: answer && answer.reply ? String(answer.reply).slice(0, 200) : null, stage: answer && answer.stage, blocked: answer && answer.blocked };
         if (answer && answer.reply) {
-          await sock.sendMessage(jid, { text: answer.reply });
+          try {
+            await sock.sendMessage(jid, { text: answer.reply });
+          } catch (e) {
+            const pn = from + '@s.whatsapp.net';
+            log('reply to', jid, 'failed:', e.message, '— retrying to', pn);
+            await sock.sendMessage(pn, { text: answer.reply });
+          }
           diag.lastSend = { at: new Date().toISOString(), jid, ok: true };
           log('out', from, JSON.stringify(answer.reply).slice(0, 120), '| stage', answer.stage);
         } else {
