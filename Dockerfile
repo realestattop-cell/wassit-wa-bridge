@@ -6,4 +6,5 @@ COPY package*.json ./
 RUN npm ci --omit=dev || npm install --omit=dev
 COPY . .
 # The session lives in Supabase, not on this disk, so a restart loses nothing.
-CMD ["node", "index.js"]
+# A transient storage error must never take the socket down: log unhandled rejections instead of exiting.
+CMD ["node", "--unhandled-rejections=warn", "index.js"]
