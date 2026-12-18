@@ -13,6 +13,7 @@ export function handleHealth(sockRef, send, diag, api) {
     last_engine: diag.lastEngine,
     last_send: diag.lastSend,
     last_skip: diag.lastSkip,
+    last_greeting: diag.lastGreeting,
     engine_api: api,
   });
 }

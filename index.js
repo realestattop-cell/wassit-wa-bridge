@@ -36,6 +36,7 @@ const diag = {
   lastInbound: null,
   lastSend: null,
   lastSkip: null,
+  lastGreeting: null,
 };
 
 // The bridge is a long-lived socket: a transient error in one callback must not take the
@@ -126,6 +127,45 @@ if (PORT) {
       return send(404, { error: 'not_found' });
     })
     .listen(PORT, () => log('api server on', PORT));
+}
+
+// The bot's own lines come from the database (w_bot_texts), so Mji can change any of them in
+// /admin without a deploy. Cached for a minute; a failed fetch falls back to the last copy.
+let textsCache = { at: 0, map: {} };
+async function botTexts() {
+  if (Date.now() - textsCache.at < 60_000) return textsCache.map;
+  const url = process.env.SUPABASE_URL;
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !key) return textsCache.map;
+  try {
+    const r = await fetch(url + '/rest/v1/w_bot_texts?select=key,body_ar', {
+      headers: { apikey: key, Authorization: 'Bearer ' + key },
+    });
+    if (r.ok) {
+      const rows = await r.json();
+      const map = {};
+      for (const row of rows) map[row.key] = row.body_ar || '';
+      textsCache = { at: Date.now(), map };
+    } else {
+      log('texts fetch status', r.status);
+    }
+  } catch (e) {
+    log('texts fetch failed', e.message);
+  }
+  return textsCache.map;
+}
+
+// A greeting is answered as a greeting, before anything else, from the database rows
+// salam_reply + welcome. Only a message that is nothing but a greeting matches.
+const SALAM_RE = /^(?:السلام\s*عليكم(?:\s*ورحمة\s*الله(?:\s*وبركاته)?)?|سلام|salam|salem|صباح\s*(?:الخير|النور)|مساء\s*(?:الخير|النور)|bonjour|bonsoir|hello|hi|هاي|أهلا|اهلا|مرحبا)[\s!.،؟?🌸🌿👋🙏😊]*$/i;
+
+async function greetingReply(text) {
+  const t = String(text || '').trim();
+  if (!SALAM_RE.test(t)) return null;
+  const texts = await botTexts();
+  const salam = texts.salam_reply || 'وعليكم السلام ورحمة الله تعالى وبركاته 🌸';
+  const welcome = texts.welcome || 'مرحبا بيك فوسيط.نت 🌿 أنا مساعد Mji فالتجزئات و البقع. واش كتقلب على أرض باش تسكن، ولا استثمار، ولا باش تبني؟';
+  return salam + '\n\n' + welcome;
 }
 
 // The phone number behind an inbound chat. WhatsApp now addresses many chats by LID
@@ -272,7 +312,9 @@ async function start() {
       diag.lastInbound = { at: new Date().toISOString(), from, jid, alt: altJid || null, text: String(text).slice(0, 200) };
       log('in', from, 'via', jid, JSON.stringify(text).slice(0, 120));
       try {
-        const answer = await askEngine(from, text, m.key.id);
+        const greet = await greetingReply(text);
+        if (greet) diag.lastGreeting = { at: new Date().toISOString(), from, text: String(text).slice(0, 80) };
+        const answer = greet ? { reply: greet, stage: 'greeting' } : await askEngine(from, text, m.key.id);
         diag.lastEngine = { at: new Date().toISOString(), ok: Boolean(answer), reply: answer && answer.reply ? String(answer.reply).slice(0, 200) : null, stage: answer && answer.stage, blocked: answer && answer.blocked };
         if (answer && answer.reply) {
           try {
