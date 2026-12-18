@@ -24,6 +24,11 @@ if (!KEY) {
 
 let state_has_code = false;
 
+// The bridge is a long-lived socket: a transient error in one callback must not take the
+// whole process (and the linked session) down with it.
+process.on('unhandledRejection', (e) => log('unhandled rejection (kept running):', (e && e.message) || e));
+process.on('uncaughtException', (e) => log('uncaught exception (kept running):', (e && e.message) || e));
+
 function log(...args) {
   console.log(new Date().toISOString(), ...args);
 }
